@@ -1,11 +1,11 @@
 import * as z from "zod";
 import { ServiceResult } from "../utils/types";
 import { generateReference } from "../utils/reference.utils";
-import { findIdempotencyKey, insertIdempotencyKey } from "../data-access-layer-core/idempotency.data-access-layer";
+import { DuplicateIdempotencyKeyError } from "../data-access-layer-core/idempotency.data-access-layer";
 import { publishEvent } from "../settings/rabbitQ.config";
 import { serverLogger } from "../settings/pino.config";
 import { db } from "../settings/db.config";
-import { ledger, outboxEvents, transactions, wallets } from "../database/schema";
+import { idempotencyKeys, ledger, outboxEvents, transactions, wallets } from "../database/schema";
 import { eq } from "drizzle-orm";
 
 // ─────────────────────────────────────────────────────────────
@@ -64,20 +64,6 @@ export const transfer_service = async (
     }
 
     const { senderUserId, receiverUserId, amount, narration, idempotencyKey } = parsed.data;
-
-
-
-    // Check idempotency
-    if (idempotencyKey) {
-        const existing = await findIdempotencyKey(idempotencyKey);
-        if (existing) {
-            return {
-                success: false,
-                error: "Duplicate request",
-                details: "This transaction has already been processed.",
-            };
-        }
-    }
 
     try {
         const p2pTranxResult = await db.transaction(async (tx) => {
@@ -166,6 +152,21 @@ export const transfer_service = async (
                 metadata: { counterpartyUserId: receiverUserId, direction: "outbound" },
             }).returning()
 
+            // Claim the idempotency key inside the transaction, before
+            // changing balances. The primary key is the concurrency guard:
+            // if two identical requests race, only one claim succeeds.
+            if (idempotencyKey) {
+                const [claimed] = await tx
+                    .insert(idempotencyKeys)
+                    .values({ key: idempotencyKey, txnId: senderTx.id })
+                    .onConflictDoNothing()
+                    .returning();
+
+                if (!claimed) {
+                    throw new DuplicateIdempotencyKeyError();
+                }
+            }
+
 
             await tx.insert(ledger).values({
                 txnId: senderTx.id,
@@ -249,13 +250,6 @@ export const transfer_service = async (
 
         const p2pTranx = p2pTranxResult.data;
 
-        // ── IDEMPOTENCY ──────────────────────────────────────
-        if (idempotencyKey) {
-            await insertIdempotencyKey(idempotencyKey, p2pTranx.senderTransaction.id);
-        }
-
-
-
         // ── PUBLISH EVENTS ───────────────────────────────────
         // We now rely on the Outbox Worker to publish the event instead of publishing directly,
         // to guarantee that the database commit and the event firing don't become out of sync.
@@ -292,6 +286,14 @@ export const transfer_service = async (
 
 
     } catch (error) {
+        if (error instanceof DuplicateIdempotencyKeyError) {
+            return {
+                success: false,
+                error: "Duplicate request",
+                details: "This transaction has already been processed.",
+            };
+        }
+
         publishEvent("transaction.failed", {
             type: "p2p_transfer",
             senderUserId,

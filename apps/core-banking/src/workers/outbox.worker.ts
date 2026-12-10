@@ -32,8 +32,9 @@ export const startOutboxWorker = () => {
 
             for (const event of pendingEvents) {
                 try {
-                    // Try to publish via RabbitMQ
-                    publishEvent(event.eventType as any, event.payload);
+                    // Try to publish via RabbitMQ. Await the publisher confirm
+                    // so we only mark the event processed once the broker has it.
+                    await publishEvent(event.eventType as any, event.payload);
 
                     // If successful, mark as processed
                     await db.update(outboxEvents)

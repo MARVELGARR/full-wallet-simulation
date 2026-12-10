@@ -7,6 +7,13 @@ import { eq } from "drizzle-orm";
 // Prevents duplicate transactions via idempotency keys.
 // ─────────────────────────────────────────────────────────────
 
+export class DuplicateIdempotencyKeyError extends Error {
+    constructor() {
+        super("Idempotency key already used");
+        this.name = "DuplicateIdempotencyKeyError";
+    }
+}
+
 /**
  * Check if an idempotency key already exists.
  */

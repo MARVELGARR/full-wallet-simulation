@@ -3,11 +3,11 @@ import { ServiceResult } from "../utils/types";
 import { generateReference } from "../utils/reference.utils";
 import { findeWalletByUserIdForUpdate } from "../data-access-layer-core/wallet.data-access-layer";
 
-import { findIdempotencyKey, insertIdempotencyKey } from "../data-access-layer-core/idempotency.data-access-layer";
+import { DuplicateIdempotencyKeyError } from "../data-access-layer-core/idempotency.data-access-layer";
 import { publishEvent } from "../settings/rabbitQ.config";
 import { serverLogger } from "../settings/pino.config";
 import { db } from "../settings/db.config";
-import { ledger, outboxEvents, transactions, wallets } from "../database/schema";
+import { idempotencyKeys, ledger, outboxEvents, transactions, wallets } from "../database/schema";
 import { eq } from "drizzle-orm";
 import { updateTransactionStatus } from "../data-access-layer-core/transaction.data-access-layer";
 
@@ -66,18 +66,6 @@ export const deposit_service = async (
 
     const { userId, amount, narration, idempotencyKey } = parsed.data;
 
-    // 2. Check idempotency (prevent duplicate deposits)
-    if (idempotencyKey) {
-        const existing = await findIdempotencyKey(idempotencyKey);
-        if (existing) {
-            return {
-                success: false,
-                error: "Duplicate request",
-                details: "This transaction has already been processed.",
-            };
-        }
-    }
-
     const reference = generateReference("FUND");
 
     try {
@@ -113,6 +101,21 @@ export const deposit_service = async (
                 narration: narration || "Wallet funding",
                 status: "pending",
             }).returning();
+
+            // 6. Claim the idempotency key inside the transaction, before
+            // changing balances. The primary key is the concurrency guard:
+            // if two identical requests race, only one claim succeeds.
+            if (idempotencyKey) {
+                const [claimed] = await tx
+                    .insert(idempotencyKeys)
+                    .values({ key: idempotencyKey, txnId: tnx.id })
+                    .onConflictDoNothing()
+                    .returning();
+
+                if (!claimed) {
+                    throw new DuplicateIdempotencyKeyError();
+                }
+            }
 
             await tx.insert(ledger).values({
                 txnId: tnx.id,
@@ -172,10 +175,6 @@ export const deposit_service = async (
         }
 
         const DepositTnx = depositResult.data;
-        // 9. Save idempotency key
-        if (idempotencyKey) {
-            await insertIdempotencyKey(idempotencyKey, DepositTnx.transaction.id);
-        }
 
         // 10. Publish event via RabbitMQ
         // Handled securely by the Outbox Worker via the outboxEvents table.
@@ -207,6 +206,14 @@ export const deposit_service = async (
             },
         };
     } catch (error) {
+        if (error instanceof DuplicateIdempotencyKeyError) {
+            return {
+                success: false,
+                error: "Duplicate request",
+                details: "This transaction has already been processed.",
+            };
+        }
+
         publishEvent("transaction.failed", {
             type: "funding",
             userId,

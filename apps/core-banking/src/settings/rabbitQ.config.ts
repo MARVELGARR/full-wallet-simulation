@@ -5,7 +5,7 @@ import amqp from "amqplib"
 type RoutingKey = "user.created" | "user.logged_in" | "user.logged_out" | "transaction.completed" | "transaction.failed"
 
 let conn: amqp.ChannelModel
-let channel: amqp.Channel
+let channel: amqp.ConfirmChannel
 
 const exchange = "user-service"
 const bankingExchange = "banking-service"
@@ -16,7 +16,7 @@ export const InitRabbitMQ = async () => {
     try {
         const connectionURL = process.env.RABBITMQ_URL || "amqp://guest:guest@localhost:5672"
         conn = await amqp.connect(connectionURL)
-        channel = await conn.createChannel()
+        channel = await conn.createConfirmChannel()
 
         // ── Dead Letter Exchange (DLX) ───────────────────────
         const dlxExchange = "dlx-exchange";
@@ -73,7 +73,18 @@ export const publishEvent = async (routeKey: RoutingKey, data: any) => {
 
     // Route to the correct exchange based on routing key
     const targetExchange = routeKey.startsWith("transaction.") ? bankingExchange : exchange;
-    channel.publish(targetExchange, routeKey, Buffer.from(JSON.stringify(data)), { persistent: true })
+
+    // Resolve only once RabbitMQ confirms it has taken responsibility for
+    // the message; reject on a nack or channel error.
+    await new Promise<void>((resolve, reject) => {
+        channel.publish(
+            targetExchange,
+            routeKey,
+            Buffer.from(JSON.stringify(data)),
+            { persistent: true },
+            (err) => (err ? reject(err) : resolve())
+        );
+    });
 }
 
 export const closeRabbitMQ = async () => {
